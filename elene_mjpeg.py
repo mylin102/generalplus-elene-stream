@@ -11,6 +11,7 @@ Code Attribution:
 from __future__ import annotations
 
 import argparse
+import datetime
 import fcntl
 import http.server
 import mmap
@@ -19,6 +20,66 @@ import struct
 import sys
 import threading
 import time
+
+# Control command protocol decoded from libidvr.so (CmdData::makeCmdAny / MyDvr::syncTime)
+CMD_MAGIC = 0xAA55
+CMD_SYNC_TIME = 0x0013
+
+
+def sync_time(elene_path: str, dt: datetime.datetime | None = None) -> datetime.datetime:
+    """Sync dashcam RTC clock by writing a 512-byte uncached command packet to elene offset 0.
+
+    Packet layout (little-endian, 10-byte header + 6-byte payload, zero-padded to 512 bytes):
+      uint16 magic   = 0xAA55
+      uint16 cmd_id  = 0x0013 (syncTime)
+      uint16 param   = 0x0000
+      uint16 length  = 6
+      uint16 resv    = 0x0000
+      uint8[6]       = [year - 2000, month, day, hour, minute, second]
+
+    Code Attribution:
+      Timestamp: 2026-12-05
+      Author: Gemini CLI
+    """
+    now = dt or datetime.datetime.now()
+    year_offset = max(0, min(255, now.year - 2000))
+    pkt = struct.pack(
+        "<5H6B",
+        CMD_MAGIC,
+        CMD_SYNC_TIME,
+        0,
+        6,
+        0,
+        year_offset,
+        now.month,
+        now.day,
+        now.hour,
+        now.minute,
+        now.second,
+    ).ljust(512, b"\x00")
+
+    flags = os.O_RDWR
+    if sys.platform.startswith("linux") and hasattr(os, "O_DIRECT"):
+        flags |= os.O_DIRECT
+    fd = os.open(elene_path, flags)
+    try:
+        if sys.platform == "darwin":
+            fcntl.fcntl(fd, getattr(fcntl, "F_NOCACHE", 48), 1)
+        os.lseek(fd, 0, os.SEEK_SET)
+        if sys.platform.startswith("linux") and hasattr(os, "O_DIRECT"):
+            # O_DIRECT requires a page-aligned buffer for writes as well.
+            buf = mmap.mmap(-1, 512)
+            try:
+                buf[:512] = pkt
+                os.writev(fd, [buf])
+            finally:
+                buf.close()
+        else:
+            os.write(fd, pkt)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return now
 
 
 class EleneCamera:
@@ -216,5 +277,14 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="0.0.0.0", help="Bind host")
     parser.add_argument("--port", type=int, default=8090, help="Bind port")
     parser.add_argument("--fps", type=float, default=20.0, help="Target max FPS")
+    parser.add_argument("--sync-time", action="store_true", help="Sync dashcam RTC to host local time on startup")
+    parser.add_argument("--sync-time-only", action="store_true", help="Sync dashcam RTC to host local time and exit")
     args = parser.parse_args()
+
+    if args.sync_time or args.sync_time_only:
+        synced = sync_time(args.path)
+        print(f"[elene] Synced dashcam RTC to {synced.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+        if args.sync_time_only:
+            sys.exit(0)
+
     run_server(args.path, args.host, args.port, args.fps)

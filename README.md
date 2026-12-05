@@ -22,6 +22,20 @@
   - 無 USB Audio Class（UAC）麥克風介面，`elene` 串流內亦無交錯音訊資料。
   - 鏡頭為定焦無限遠（近拍約 15cm 會糊，中遠距離清晰）。
 
+### `elene` 控制與校時協定（從 `uCarDvr.apk` / `libidvr.so` 逆向並實測驗證）
+透過將 **512-byte 對齊**的指令封包以無快取方式寫回 `elene` 的 **Offset 0**（`O_RDWR` + `F_NOCACHE`/`O_DIRECT`），即可控制行車記錄器：
+
+| Offset | 型別 | 內容 |
+| :--- | :--- | :--- |
+| `0..1` | `uint16` | Magic `0xAA55`（Little-Endian `55 AA`） |
+| `2..3` | `uint16` | `cmd_id`（校時為 `0x0013`） |
+| `4..5` | `uint16` | `param`（校時為 `0x0000`） |
+| `6..7` | `uint16` | `length`（payload 長度，校時為 `6`） |
+| `8..9` | `uint16` | `0x0000`（保留） |
+| `10..15` | `uint8[6]` | 校時 payload：`[year - 2000, month, day, hour, minute, second]`（其餘補 `0x00` 至 512 bytes） |
+
+實測送出 `0x0013` 後，畫面左下角時間浮水印立即從預設 `2025/03/28` 更新為本機系統時間。
+
 ---
 
 ## 2. 為什麼要這樣做？以及與「工業相機標準驅動」的比較
@@ -57,10 +71,15 @@
 
 ### macOS（Apple Silicon 建議使用 E-Core 執行）
 ```bash
+# 啟動串流並在開機時自動同步行車記錄器時間
 taskpolicy -c background python3 elene_mjpeg.py \
   --path "/Volumes/NO NAME/elene" \
   --port 8090 \
-  --fps 20
+  --fps 20 \
+  --sync-time
+
+# 僅同步 RTC 時間後結束
+taskpolicy -c background python3 elene_mjpeg.py --sync-time-only
 ```
 
 ### Linux
